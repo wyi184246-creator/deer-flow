@@ -1673,7 +1673,8 @@ class DeerFlowClient:
                 is invalid (nothing is written).
             OSError: If the config file cannot be written.
         """
-        storage = get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config)
+        user_id = get_effective_user_id()
+        storage = get_or_new_user_skill_storage(user_id, app_config=self._app_config)
         skills = storage.load_skills(enabled_only=False)
         skill = next((s for s in skills if s.name == name), None)
         if skill is None:
@@ -1683,7 +1684,8 @@ class DeerFlowClient:
         # CUSTOM / LEGACY skills → per-user _skill_states.json (isolated state).
         from deerflow.skills.types import SkillCategory
 
-        if skill.category == SkillCategory.PUBLIC:
+        is_public = skill.category == SkillCategory.PUBLIC
+        if is_public:
             config_path = ExtensionsConfig.resolve_config_path()
             if config_path is None:
                 raise FileNotFoundError("Cannot locate extensions_config.json. Set DEER_FLOW_EXTENSIONS_CONFIG_PATH or ensure it exists in the project root.")
@@ -1713,28 +1715,7 @@ class DeerFlowClient:
                 with managed_global_state_write(storage, name), extensions_config_write_lock, extensions_config_file_lock(config_path):
                     self._write_skill_enabled_state(config_path, name, enabled)
 
-        # Invalidate the prompt cache for this caller (and for all users if
-        # the changed skill is PUBLIC, since PUBLIC state is shared). Mirrors
-        # what ``routers/skills.py::update_skill`` does — without this the
-        # cached enabled-state would stay stale until process restart. See
-        # review feedback on PR #3889.
-        try:
-            from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
-
-            skill_category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
-            if skill_category_value == SkillCategory.PUBLIC.value:
-                clear_skills_system_prompt_cache()
-            else:
-                invalidate_user_skill_cache(get_effective_user_id())
-        except Exception as exc:
-            # Don't let cache-invalidation failures mask the actual write
-            # success — log and continue. The stale-cache window is bounded
-            # by the next config reload.
-            import logging
-
-            logging.getLogger(__name__).warning("Failed to invalidate skills prompt cache after update_skill: %s", exc)
-
-        self.reset_agent()
+        self._reset_skill_caches(user_id=None if is_public else user_id, action="updated")
 
         updated = next((s for s in storage.load_skills(enabled_only=False) if s.name == name), None)
         if updated is None:
@@ -1765,16 +1746,24 @@ class DeerFlowClient:
         if not result.get("success"):
             return result
 
-        # The archive is already installed. A local cache failure must not
-        # prevent the graph reset or the notification to other processes.
+        self._reset_skill_caches(user_id=user_id, action="installed")
+        return result
+
+    def _reset_skill_caches(self, *, user_id: str | None, action: str) -> None:
+        """Reset local and peer caches after a durable skill change; None means all users."""
+        # If local invalidation fails, still notify peers and let the next
+        # local poll apply our own marker instead of skipping it.
         local_cache_invalidated = False
         try:
-            from deerflow.agents.lead_agent.prompt import invalidate_user_skill_cache
+            from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
 
-            invalidate_user_skill_cache(user_id)
+            if user_id is None:
+                clear_skills_system_prompt_cache()
+            else:
+                invalidate_user_skill_cache(user_id)
             local_cache_invalidated = True
         except Exception:
-            logger.warning("Skill installed, but local skill cache invalidation failed", exc_info=True)
+            logger.warning("Skill %s, but local skill cache invalidation failed", action, exc_info=True)
         self.reset_agent()
 
         try:
@@ -1782,8 +1771,7 @@ class DeerFlowClient:
 
             publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
         except Exception:
-            logger.warning("Skill installed, but the shared skill cache reset could not be published", exc_info=True)
-        return result
+            logger.warning("Skill %s, but the shared skill cache reset could not be published", action, exc_info=True)
 
     # ------------------------------------------------------------------
     # Public API — memory management

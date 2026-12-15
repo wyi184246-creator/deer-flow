@@ -772,47 +772,98 @@ class TestConfigManagement:
         assert "test-server" in written["mcpServers"]
         assert written["middlewares"] == ["pkg:Middleware"]
 
-    def test_update_skill_writes_and_invalidates(self, e2e_env, tmp_path, monkeypatch):
-        """update_skill() writes extensions_config.json and invalidates the agent."""
+    @pytest.fixture
+    def skill_config(self, tmp_path, monkeypatch, e2e_env):
+        from deerflow.config.extensions_config import reload_extensions_config, reset_extensions_config
+
         config_file = tmp_path / "extensions_config.json"
-        config_file.write_text(json.dumps({"mcpServers": {}, "skills": {}, "middlewares": ["pkg:Middleware"]}))
+        config_file.write_text(json.dumps({"skills": {}, "middlewares": ["pkg:Middleware"]}), encoding="utf-8", newline="\n")
         monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
-
-        from deerflow.config.extensions_config import reload_extensions_config
-
+        monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(tmp_path / "skills"))
+        self._write_skill(tmp_path / "skills" / "public", "public-demo")
         reload_extensions_config()
+        try:
+            yield config_file
+        finally:
+            reset_extensions_config()
 
-        c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
-        c._agent_cache = _CachedAgent(("a", "b", "c", "d"), MagicMock(), None)
+    @staticmethod
+    def _write_skill(root, name):
+        directory = root / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Test skill\n---\n\nTest content.\n", encoding="utf-8", newline="\n")
 
-        # Use a real skill name from the public skills directory
-        skills = c.list_skills()
-        if not skills["skills"]:
-            pytest.skip("No skills available for testing")
-        skill_name = skills["skills"][0]["name"]
+    @pytest.fixture
+    def skill_peer(self, skill_config):
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
 
-        result = c.update_skill(skill_name, enabled=False)
-        assert result["name"] == skill_name
+        peer = SharedResetMarkerTracker(SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        assert peer.poll() is None
+        return peer
+
+    def test_update_skill_writes_and_invalidates(self, skill_config, skill_peer, client):
+        client._agent_cache = _CachedAgent(("a", "b", "c", "d"), MagicMock(), None)
+        result = client.update_skill("public-demo", enabled=False)
+
+        assert result["name"] == "public-demo"
         assert result["enabled"] is False
-        written = json.loads(config_file.read_text())
+        written = json.loads(skill_config.read_text(encoding="utf-8"))
         assert written["middlewares"] == ["pkg:Middleware"]
+        assert written["skills"]["public-demo"]["enabled"] is False
+        assert client._agent_cache is None
+        change = skill_peer.poll()
+        assert change is not None and change.user_ids is None
 
-        # Agent should be invalidated
-        assert c._agent_cache is None
+    @pytest.mark.parametrize("category", ["custom", "legacy"])
+    def test_update_skill_notifies_only_the_owner(self, skill_peer, client, tmp_path, category):
+        from deerflow.runtime.user_context import get_effective_user_id
 
-    def test_update_skill_nonexistent_raises(self, e2e_env, tmp_path, monkeypatch):
-        """update_skill() raises ValueError for nonexistent skill."""
-        config_file = tmp_path / "extensions_config.json"
-        config_file.write_text(json.dumps({"mcpServers": {}, "skills": {}}))
-        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
+        # Global custom skills appear as legacy when the user has no custom skills.
+        user_id = get_effective_user_id()
+        root = tmp_path / "users" / user_id if category == "custom" else tmp_path
+        self._write_skill(root / "skills" / "custom", "user-demo")
+        result = client.update_skill("user-demo", enabled=False)
 
-        from deerflow.config.extensions_config import reload_extensions_config
+        assert result["category"] == category
+        assert result["enabled"] is False
+        change = skill_peer.poll()
+        assert change is not None and change.user_ids == {user_id}
 
-        reload_extensions_config()
+    def test_update_skill_notifies_peers_despite_local_cache_failure(self, skill_peer, client, monkeypatch, caplog):
+        from deerflow.agents.lead_agent import prompt
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
 
-        c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
+        local = SharedResetMarkerTracker(prompt.SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        monkeypatch.setattr(prompt, "_skills_cache_reset_tracker", local)
+        assert [skill.name for skill in prompt.get_enabled_skills_for_config(client._app_config)] == ["public-demo"]
+        failure = RuntimeError("local cache unavailable")
+        monkeypatch.setattr(prompt, "clear_skills_system_prompt_cache", MagicMock(side_effect=failure))
+
+        assert client.update_skill("public-demo", enabled=False)["enabled"] is False
+        assert skill_peer.poll() is not None
+        # The publisher must not skip its own reset if its cache is still stale.
+        assert prompt.get_enabled_skills_for_config(client._app_config) == []
+        assert any(record.exc_info and record.exc_info[1] is failure for record in caplog.records)
+
+    def test_update_skill_preserves_success_when_marker_cannot_be_written(self, skill_config, client, caplog):
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER, SkillCacheResetPublishError
+
+        SKILLS_CACHE_RESET_MARKER.path_for(skill_config).mkdir()
+        assert client.update_skill("public-demo", enabled=False)["enabled"] is False
+        assert json.loads(skill_config.read_text(encoding="utf-8"))["skills"]["public-demo"]["enabled"] is False
+        assert any(record.exc_info and isinstance(record.exc_info[1], SkillCacheResetPublishError) for record in caplog.records)
+
+    def test_update_skill_nonexistent_raises(self, skill_peer, client):
         with pytest.raises(ValueError, match="not found"):
-            c.update_skill("nonexistent-skill-xyz", enabled=True)
+            client.update_skill("nonexistent-skill-xyz", enabled=True)
+        assert skill_peer.poll() is None
+
+    def test_update_skill_failed_write_does_not_notify(self, skill_config, skill_peer, client):
+        skill_config.write_text("{", encoding="utf-8", newline="\n")
+        with pytest.raises(ValueError):
+            client.update_skill("public-demo", enabled=False)
+        assert skill_peer.poll() is None
 
 
 # ---------------------------------------------------------------------------
